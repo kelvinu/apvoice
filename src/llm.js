@@ -8,8 +8,15 @@ import { get } from './creds.js';
 
 // Every provider here is OpenAI-compatible (`POST {base}/chat/completions`), which is the
 // only integration contract. Adding a provider is a table entry, not a code path.
-//   thinkingParam: only DeepSeek/Kimi accept the `thinking` body field; sending it to
-//   OpenAI or Anthropic is a 400 on every single turn (i.e. a dead call), so it is opt-in.
+//   thinkingParam:    only DeepSeek/Kimi accept the `thinking` body field; sending it to
+//                     OpenAI or Anthropic is a 400 on every turn (i.e. a dead call). Opt-in.
+//   tokenParam:       the newest OpenAI models reject `max_tokens` outright and want
+//                     `max_completion_tokens`.
+//   supportsTemperature: Kimi rejects anything but temperature=1 (`invalid temperature:
+//                     only 1 is allowed for this model`), as do the gpt-6/5.x family. For a
+//                     voice agent the default is fine, so we just do not send it.
+// A 400 that names one of those three still triggers one automatic compatibility retry in
+// chat(), so a model swap cannot turn into silence on a live call.
 export const PROVIDERS = {
   deepseek: {
     base: 'https://api.deepseek.com/v1',
@@ -20,19 +27,22 @@ export const PROVIDERS = {
   kimi: {
     base: process.env.KIMI_BASE_URL || 'https://api.moonshot.ai/v1',
     keyEnv: 'KIMI_API_KEY',
-    models: { fast: 'kimi-k2-turbo-preview', reason: 'kimi-k2-thinking' },
+    models: { fast: 'kimi-k2.7-code-highspeed', reason: 'kimi-k3' },
     thinkingParam: true,
+    supportsTemperature: false,
   },
   openai: {
     base: 'https://api.openai.com/v1',
     keyEnv: 'OPENAI_API_KEY',
-    models: { fast: 'gpt-4o-mini', reason: 'gpt-4o' },
+    models: { fast: 'gpt-5.4-nano', reason: 'gpt-6-astra' },
+    tokenParam: 'max_completion_tokens',
+    supportsTemperature: false,
   },
   anthropic: {
     // Anthropic's OpenAI-compatibility layer, so the same client works unchanged.
     base: 'https://api.anthropic.com/v1',
     keyEnv: 'ANTHROPIC_API_KEY',
-    models: { fast: 'claude-haiku-4-5-20251001', reason: 'claude-sonnet-5' },
+    models: { fast: 'claude-haiku-4-5-20251001', reason: 'claude-opus-5', frontier: 'claude-fable-5-1' },
     extraHeaders: { 'anthropic-version': '2023-06-01' },
   },
   xai: {
@@ -154,7 +164,7 @@ function pick(loop) {
     get(`APVOICE_LOOP${loop}_PROVIDER`) || get(`APVOICE_LOOP${loop}_MODEL`) || get('APVOICE_PROVIDER') || get('APVOICE_MODEL'),
   );
   const source = perLoop.provider || perLoop.model ? 'override' : fromEnv ? 'env' : 'default';
-  return { name: p, base: prov.base, keyEnv: prov.keyEnv, model, source };
+  return { name: p, ...prov, model, source };
 }
 
 /** Routes in flight, plus what is overriding them — the answer to "which brain is live?". */
@@ -187,12 +197,13 @@ export async function chat({
   const t = setTimeout(() => ac.abort(), timeoutMs);
   if (signal) signal.addEventListener('abort', () => ac.abort(), { once: true });
 
+  const tokenParam = prov.tokenParam || 'max_tokens';
   const body = {
     model: prov.model,
     messages: system ? [{ role: 'system', content: system }, ...messages] : messages,
-    max_tokens: maxTokens,
-    temperature,
+    [tokenParam]: maxTokens,
   };
+  if (prov.supportsTemperature !== false) body.temperature = temperature;
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}`, ...(prov.extraHeaders || {}) };
   if (json) body.response_format = { type: 'json_object' };
   // Reflex loop must not spend its latency budget thinking. Measured: with thinking on,
@@ -207,25 +218,95 @@ export async function chat({
 
   const started = Date.now();
   try {
-    const r = await fetch(`${prov.base}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: ac.signal,
-    });
-    const ms = Date.now() - started;
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      return { text: '', ms, model: prov.model, error: `http ${r.status} ${JSON.stringify(j).slice(0, 300)}` };
+    let compat = null;
+    const post = () =>
+      fetch(`${prov.base}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: ac.signal,
+      });
+
+    let r = await post();
+    let j = await r.json().catch(() => ({}));
+
+    // One compatibility retry. Providers disagree on parameter names (`max_tokens` vs
+    // `max_completion_tokens`) and on whether `temperature`/`thinking` may be sent at all,
+    // and the disagreement is per-MODEL, so a table entry can go stale the day a new model
+    // ships. On a voice call a 400 is not an error message, it is dead air, so the client
+    // repairs itself once before giving up. compat records what had to change.
+    if (!r.ok && r.status === 400) {
+      const msg = JSON.stringify(j);
+      const drop = [];
+      if (/max_tokens/.test(msg) && !/max_completion_tokens/.test(String(body.max_completion_tokens))) {
+        if (body.max_tokens !== undefined) {
+          body.max_completion_tokens = body.max_tokens;
+          delete body.max_tokens;
+          drop.push('max_tokens->max_completion_tokens');
+        }
+      }
+      if (/temperature/.test(msg) && 'temperature' in body) {
+        delete body.temperature;
+        drop.push('drop temperature');
+      }
+      if (/thinking/.test(msg) && body.thinking) {
+        delete body.thinking;
+        drop.push('drop thinking');
+      }
+      // DeepSeek/OpenAI reject `response_format: json_object` unless the prompt literally
+      // contains the word "json". Our loop prompts do, but a mandate author can change that
+      // text — so fall back to plain text and let extractJson() brace-scan the reply.
+      if (/response_format|json_object/.test(msg) && body.response_format) {
+        delete body.response_format;
+        drop.push('drop response_format');
+      }
+      if (drop.length) {
+        compat = drop.join(', ');
+        r = await post();
+        j = await r.json().catch(() => ({}));
+      }
     }
+
+    const ms = Date.now() - started;
+    if (!r.ok) {
+      return {
+        text: '',
+        ms,
+        model: prov.model,
+        compat,
+        error: `http ${r.status} ${JSON.stringify(j).slice(0, 300)}`,
+      };
+    }
+
+    // Reasoning models (measured: deepseek-flash, deepseek-v4-pro, kimi-k3, kimi-k2.7) IGNORE
+    // `thinking:{type:'disabled'}` and will happily spend the entire budget on reasoning tokens,
+    // returning finish_reason=length with EMPTY content. On a voice call that is silence.
+    // One bump-and-retry costs ~1s and only fires on a turn that would otherwise have produced
+    // nothing at all — strictly better than the fail-closed filler.
+    const finish0 = j?.choices?.[0]?.finish_reason;
+    const text0 = String(j?.choices?.[0]?.message?.content ?? '');
+    if (finish0 === 'length' && !text0.trim()) {
+      const bump = Math.min(Math.max(maxTokens * 4, 1024), 4096);
+      const keyInUse = body.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
+      body[keyInUse] = bump;
+      const r2 = await post();
+      const j2 = await r2.json().catch(() => ({}));
+      if (r2.ok) {
+        r = r2;
+        j = j2;
+        compat = [compat, `token bump ${maxTokens}->${bump}`].filter(Boolean).join('; ');
+      }
+    }
+
     const text = j?.choices?.[0]?.message?.content ?? '';
     const out = {
       text: String(text),
-      ms,
+      ms: Date.now() - started,
       model: prov.model,
       usage: j.usage,
       finish: j?.choices?.[0]?.finish_reason,
       reasoned: Boolean(j?.choices?.[0]?.message?.reasoning_content),
+      compat,
     };
     if (out.finish === 'length' && !out.text) out.error = 'empty_content_budget_exhausted_by_reasoning';
     if (json) out.data = extractJson(out.text);
@@ -235,6 +316,7 @@ export async function chat({
       text: '',
       ms: Date.now() - started,
       model: prov.model,
+      compat: null,
       error: e.name === 'AbortError' ? 'timeout' : String(e.message || e),
     };
   } finally {

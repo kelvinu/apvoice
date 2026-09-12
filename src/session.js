@@ -334,17 +334,64 @@ export class CallSession {
       return { ok: false, error: `tool "${name}" not in mandate.bounds.allowed_actions` };
     }
     if (name === 'record_discovery') {
-      // Models flatten args constantly: {field,value}, {key,answer}, or {membership_number:"..."}.
-      // Accept all three; a discovery that cannot be parsed is a discovery lost.
-      let pairs = [];
-      if (args.field !== undefined || args.key !== undefined || args.name !== undefined) {
-        pairs.push({ field: args.field ?? args.key ?? args.name, value: args.value ?? args.answer ?? args.text });
-      } else {
-        for (const [k, v] of Object.entries(args)) {
-          if (v === null || ['field', 'value', 'evidence', 'confidence'].includes(k)) continue;
-          pairs.push({ field: k, value: typeof v === 'object' ? JSON.stringify(v) : v });
+      // Models flatten, rename and nest tool args constantly. Measured shapes for the same fact:
+      //   {membership_number:"8842 119 007"}          (deepseek)
+      //   {field:"membership_number", value:"..."}    (kimi)
+      //   {discovery_type:"membership_number", value:"..."}  (gpt-5.4-nano)
+      //   {discovery:{membership_number:"..."}, notes:"..."}  (gpt-5.x nesting + prose)
+      // A discovery that cannot be parsed is a discovery lost, so all of them resolve to the
+      // mandate's own discovery_schema. Anything unrecognised is still recorded rather than
+      // dropped — in_mandate_schema=0 marks it for review.
+      const schemaFields = (this.mandate.discovery_schema || []).map((d) => d.field);
+      const norm = (k) =>
+        String(k)
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '') // only strip the prefix when something remains, or "field" -> ""
+          .replace(/^(discovery|discovered|fact|field|record)(.+)$/, '$2');
+      const FIELDISH = ['field', 'key', 'name', 'type', 'fieldname'];
+      const VALUEISH = ['value', 'answer', 'text', 'result', 'content'];
+      const NOISE = ['evidence', 'confidence', 'notes', 'note', 'reason', 'comment', 'summary', 'status', 'ok'];
+
+      const flat = {};
+      for (const [k, v] of Object.entries(args)) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && !schemaFields.includes(k)) {
+          Object.assign(flat, v); // unwrap one nesting level
+          continue;
         }
+        flat[k] = v;
       }
+
+      const named = [];
+      const extra = [];
+      let fieldish = null;
+      let valueish = null;
+      for (const [k, v] of Object.entries(flat)) {
+        if (v === null || v === undefined) continue;
+        if (schemaFields.includes(k)) {
+          named.push({ field: k, value: v });
+          continue;
+        }
+        const n = norm(k);
+        const hit = schemaFields.find((f) => norm(f) === n);
+        if (hit) {
+          named.push({ field: hit, value: v });
+          continue;
+        }
+        if (FIELDISH.includes(n)) {
+          fieldish = v;
+          continue;
+        }
+        if (VALUEISH.includes(n)) {
+          valueish = v;
+          continue;
+        }
+        if (NOISE.includes(n)) continue;
+        extra.push({ field: k, value: v });
+      }
+      let pairs;
+      if (named.length) pairs = [...named, ...extra];
+      else if (fieldish !== null && valueish !== null) pairs = [{ field: fieldish, value: valueish }];
+      else pairs = [...extra];
       pairs = pairs.filter((p) => p.field !== undefined && p.field !== null && String(p.field).trim());
       if (!pairs.length) return { ok: false, error: 'record_discovery needs a field name and a value' };
       const recorded = [];
