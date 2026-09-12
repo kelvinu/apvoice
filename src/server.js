@@ -17,8 +17,8 @@ import { db, nowIso } from './db.js';
 import { compileMandate, saveMandate, loadMandate, listMandates } from './mandate.js';
 import { Breaker, signOwnerToken, signRelayToken, verifyRelayToken } from './policy.js';
 import { CallSession } from './session.js';
-import { routeInfo } from './llm.js';
-import { redacted, missingTwilio, twilioCreds } from './creds.js';
+import { routeInfo, setRouting, PROVIDERS } from './llm.js';
+import { redacted, missingTwilio, twilioCreds, get as getKey } from './creds.js';
 import { SimTransport } from './adapters/sim.js';
 import { TwilioRelayTransport, placeCall, previewPayload, relayTwiml, verifyTwilioSignature, RELAY_PATH } from './adapters/twilio.js';
 
@@ -92,7 +92,10 @@ if (isPublicHost(process.env.APVOICE_PUBLIC_HOST)) {
 app.get('/healthz', async () => ({
   ok: true,
   at: nowIso(),
-  routes: Object.fromEntries(Object.entries(routeInfo()).map(([k, v]) => [k, `${v.name}:${v.model}`])),
+  routes: (() => {
+    const r = routeInfo();
+    return { loopA: `${r.loopA.name}:${r.loopA.model}`, loopB: `${r.loopB.name}:${r.loopB.model}` };
+  })(),
   credentials: redacted(),
   twilio_missing: missingTwilio(),
   ui: '/ui',
@@ -233,6 +236,33 @@ app.post('/v1/policy/dnc', async (req) => {
   ).run(JSON.stringify([...list]), nowIso());
   return { ok: true, dnc: [...list] };
 });
+
+// ------------------------------------------------------------------ brain routing
+// Which model answers is the one thing that has to be changeable while calls are in flight.
+// No restart, no redeploy: this writes a tiny override file on the data volume that llm.js
+// re-reads within ~2s, so a switch lands on the next turn. Env vars stay the baseline.
+app.get('/v1/routing', async () => ({
+  ok: true,
+  providers: Object.entries(PROVIDERS).map(([name, p]) => ({
+    name,
+    base: p.base,
+    key_env: p.keyEnv,
+    key_present: Boolean(getKey(p.keyEnv)),
+    models: p.models,
+  })),
+  routing: routeInfo(),
+}));
+
+const setRoutingHandler = async (req, reply) => {
+  try {
+    const routing = setRouting(req.body || {});
+    return { ok: true, routing };
+  } catch (e) {
+    return reply.code(400).send({ ok: false, error: String(e.message || e) });
+  }
+};
+app.put('/v1/routing', setRoutingHandler);
+app.post('/v1/routing', setRoutingHandler);
 
 app.post('/v1/owner-token', async (req) => {
   const { to, objective, ttl_seconds } = req.body || {};
