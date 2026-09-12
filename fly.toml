@@ -1,0 +1,45 @@
+# apvoice on Fly.
+#
+# One machine, always on. `auto_stop_machines = false` is the whole point: Twilio opens the relay
+# socket the instant a human answers, so a service that sleeps is a service that drops the call
+# that would have woken it.
+app = "apvoice"
+primary_region = "sin"   # closest to HK/SG destinations and to the model endpoints
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  APVOICE_PORT = "8130"
+  APVOICE_DATA = "/data"
+  # Must be the real public origin: the TwiML wss URL is derived from it, and Twilio's webhook
+  # signature is verified against it. Change this and you must redeploy.
+  APVOICE_PUBLIC_HOST = "https://apvoice.fly.dev"
+  APVOICE_LOG = "info"
+
+[[mounts]]
+  source = "apvoice_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8130
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 200
+    hard_limit = 400
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[checks.health]
+  type = "http"
+  port = 8130
+  path = "/healthz"
+  interval = "30s"
+  timeout = "5s"
+  grace_period = "10s"
