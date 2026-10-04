@@ -6,6 +6,7 @@ import { db, nowIso, uid, chainHash } from './db.js';
 import { chat } from './llm.js';
 import { Vault, Gate, Breaker } from './policy.js';
 import { renderLoopA, renderLoopB, IDENTITY_MODES } from './mandate.js';
+import { onCallEnded } from './report.js';
 
 const ACTS = new Set(['speak', 'hold', 'tool', 'deliberate', 'end']);
 
@@ -23,6 +24,27 @@ const ACT_ALIASES = {
 // sqlite bind safety: undefined is not bindable, raw objects silently break binds
 const str = (v) => (v === undefined || v === null ? null : typeof v === 'object' ? JSON.stringify(v) : String(v));
 const num = (v) => (v === undefined || v === null || Number.isNaN(Number(v)) ? null : Number(v));
+
+/**
+ * A summary that is really an act payload is not a summary. Asked for prose, models drift back
+ * into JSON ({"type":"speak","text":"Thank you, I have it noted."}) — and that string then lands
+ * in the compliance record as the stated outcome of the call. Prefer the human text inside it;
+ * if there is none, keep the raw text rather than losing the turn.
+ */
+function cleanSummary(text) {
+  const s = String(text ?? '').trim();
+  if (!s) return null;
+  if (s.startsWith('{')) {
+    try {
+      const j = JSON.parse(s);
+      const inner = j.summary || j.text || j.say;
+      if (typeof inner === 'string' && inner.trim()) return inner.trim();
+    } catch {
+      /* not JSON — keep as-is */
+    }
+  }
+  return s;
+}
 
 export function normalizeAct(act) {
   if (!act || typeof act !== 'object') return null;
@@ -259,6 +281,13 @@ export class CallSession {
       this.id,
     );
     await this.transport?.ended?.(reason, this.stateCard);
+    // Report-back. Deliberately AFTER the record is written and deliberately unable to throw:
+    // the compliance artifact is already durable, and delivery has its own ledger.
+    try {
+      onCallEnded(this.id);
+    } catch {
+      /* delivery is best-effort here; the sweeper retries */
+    }
     this.onEnded?.();
   }
 
@@ -588,6 +617,6 @@ export class CallSession {
       maxTokens: 300,
       timeoutMs: 40_000,
     });
-    return r.error ? null : r.text;
+    return r.error ? null : cleanSummary(r.text);
   }
 }

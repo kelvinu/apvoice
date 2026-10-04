@@ -59,6 +59,15 @@ const DEFAULTS = {
     disclosure: "Just so you know, I'm an AI assistant calling on behalf of Kelvin — is that alright?",
   },
   dial: { allowed_numbers: [], blocked_numbers: [], dnc_check: true, recording_consent: 'announce' },
+  // Report-back: where the outcome of this call goes when it ends. A mandate says WHERE a
+  // report goes; credentials for the channel live in the environment, never here.
+  //   to: [{channel:'webhook'|'apbridge'|'telegram'|'email', target:'…', include?[]}]
+  //   on: ['call_end']  (reserved: 'escalation', 'discovery')
+  report: {
+    to: [],
+    include: ['summary', 'discoveries', 'transcript'],
+    on: ['call_end'],
+  },
   owner_authorization: null, // HMAC-bound token, required for impersonation_unattested
 };
 
@@ -95,6 +104,18 @@ export function validateMandate(m) {
     errs.push(`identity_mode "${m.identity_mode}" requires owner_authorization (signed token)`);
   }
   if (!Array.isArray(m.guardrails?.never_say)) errs.push('guardrails.never_say must be an array');
+  // Report targets are validated at compile time so a typo is a 400 here, not a silent
+  // non-delivery two minutes after a real call.
+  const CHANNELS = ['webhook', 'apbridge', 'telegram', 'email'];
+  for (const t of m.report?.to || []) {
+    if (!CHANNELS.includes(String(t?.channel || '').toLowerCase())) {
+      errs.push(`report.to channel must be one of ${CHANNELS.join('|')} (got ${JSON.stringify(t?.channel)})`);
+    }
+    if (!t?.target) errs.push(`report.to entry needs a target: ${JSON.stringify(t)}`);
+    if (String(t?.channel).toLowerCase() === 'webhook' && !/^https?:\/\//.test(String(t?.target || ''))) {
+      errs.push(`webhook report target must be an http(s) URL (got ${t?.target})`);
+    }
+  }
   return errs;
 }
 

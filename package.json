@@ -8,6 +8,8 @@
     "start": "node src/server.js",
     "selftest": "APVOICE_DATA=./data/test node scripts/selftest.js",
     "conformance": "node scripts/relay-conformance.js",
+    "e2e": "node scripts/e2e-loop.js",
+    "mcp": "node services/mcp/src/server.js",
     "sim": "node scripts/sim-call.js"
   },
   "dependencies": {

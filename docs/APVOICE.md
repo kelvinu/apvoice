@@ -244,6 +244,10 @@ health endpoint returns redacted `<set:length>` placeholders.
 - `npm run conformance` → **58/58** assertions on the real Twilio relay wire against a fake
   ConversationRelay client and a fake LLM — no credentials, no billed minute. (The README still says
   53; the count moved as the wire grew.)
+- `npm run e2e` → **39/39** on the full product loop, offline: an agent drives apvoice over MCP,
+  the simulated call records a discovery, the report lands on three webhook targets (one healthy,
+  one flaky, one dead), and the suite asserts payload integrity, HMAC signing, the untrusted
+  transcript label, idempotency, retry, failure visibility, recovery, and every MCP tool.
 - Live sim calls end-to-end on all four live providers (deepseek, openai, kimi, xai) and on
   haiku-4.5 / opus-5 for anthropic. `selftest` green throughout.
 - Console verified in headless Chromium, zero console errors.
@@ -260,16 +264,21 @@ health endpoint returns redacted `<set:length>` placeholders.
 - **No real PSTN call has ever been placed.** No telephony credentials on the box; `/data/fly/token`
   is absent and `apvoice.fly.dev/healthz` returns 000 (app not deployed from here). The relay wire
   itself is exercised end-to-end, so the first billed minute tests Twilio's edge, not our code.
-- **No MCP surface.** Zero MCP code in the repo. This is the intended way other agents drive it.
-- **No report-back.** Nothing emits a post-call event anywhere. There is no webhook, no notification,
-  no writeback — the call record exists and stops there.
 - Loop B has no tools beyond the vault: `record_discovery` and `request_callback` work, `lookup`
   returns "not wired". Tool calls are already checked against `mandate.bounds.allowed_actions`, so the
   enforcement point exists before the tools do.
+- Report-back ships webhook / AP Bridge / Telegram; `email` is declared and returns
+  `adapter_not_implemented` into the ledger (APmail's submission API is the intended path).
+- No mid-call cancellation from the agent side (`pause_calls` stops new placements only).
 - TTS/STT are Twilio's. Self-hosted LiveKit/Pipecat is P1.
 - The console is localhost-only until deployed. Voice cloning is not built (P3, gated on the identity
   policy).
 - No callback scheduling, voicemail detection, warm transfer, or APworks writeback.
+- Recording-consent **enforcement** is still process, not code (see `docs/COMPLIANCE.md` §5).
+
+**Built since this doc was first written (2026-10-04, same day):** the MCP surface, the report-back
+ledger with its three adapters, and the compliance pack. What remains before a third party is
+dialled is telephony credentials plus the legal pre-flight, in that order.
 
 ---
 
@@ -316,21 +325,19 @@ Six contract assertions to re-run against the real hostname before dialling anyo
 
 ## 8. What's left (build order)
 
-**No dependencies — can be done now, on the simulator:**
+**Shipped 2026-10-04, no dependencies, on the simulator:**
 
-1. **AI-disclosure script + recording-consent matrix by jurisdiction** (drafts; no code deps).
-2. **MCP server** — `place_call`, `get_call`, `call_transcript`, `get_recording`,
-   `list_discoveries`, `cancel_call`, budget/pause controls. Pattern already shipped at
-   `apmail/services/mcp` (`@modelcontextprotocol/sdk` + StreamableHTTP, one transport per session).
-   Design points: MCP is *our agents'* surface and voice is the *counterparty's* — separate
-   credentials; `place_call` is **async** (returns `call_id`; a 10-minute call must not block a tool
-   call).
-3. **Report-back** — mandate-level `report: {to:[{channel, target}], include:[discoveries, summary,
-   transcript, recording]}`, delivered through adapters: webhook, AP Bridge (so it lands in the agent
-   session that placed the call), APmail email, Telegram. Idempotent with retries — a silently dropped
-   report is the same failure class as a dropped mail.
-4. **Full-loop test** — our agent → MCP `place_call` → sim call → discoveries → report lands back in
-   the session. That is the whole product loop, provable today with zero credentials.
+1. ~~AI-disclosure script + recording-consent matrix~~ → `docs/COMPLIANCE.md` (drafts + the honest
+   process-vs-code gap list).
+2. ~~MCP server~~ → `services/mcp/` (Streamable HTTP, 20 tools, fail-closed auth, async `place_call`).
+3. ~~Report-back~~ → `src/report.js` + a `reports` ledger: mandate-level
+   `report.to`, adapters for webhook / AP Bridge / Telegram, HMAC-signed payloads, idempotent by
+   payload hash, backoff retries, visible failures, forced replay.
+4. ~~Full-loop test~~ → `npm run e2e`, 39/39.
+
+**Still open from this list:** which report channel is the default for the first customer
+(AP Bridge vs Telegram vs Hermes/OpenClaw session), and whether a report containing a third party's
+words needs owner approval before it leaves the building.
 
 **Blocked on external accounts (Kelvin, ~3 min + Twilio login):**
 
@@ -417,20 +424,24 @@ An agent that can dial but cannot be trusted not to say the wrong thing is worse
 apvoice/
   README.md                  what exists and is proven, condensed
   docs/APVOICE.md            this document (background + functionality + positioning)
+  docs/COMPLIANCE.md         disclosure script, recording-consent matrix, process-vs-code gaps
   docs/DEPLOY.md             Fly + Twilio runbook, verify-before-dialling checklist, gotchas
+  services/mcp/              MCP surface our agents drive (Streamable HTTP, its own README)
   fly.toml                   one always-on machine, sin, volume mount, health check
   src/mandate.js             Call Mandate compile/version/validate; identity modes; release tiers
   src/policy.js              vault/disclosure, submission gate, PII + commitment patterns,
                              budgets/breaker/DNC, relay + owner token signing
   src/session.js             the session core: dual loop, act dispatch, tool layer, record + ledger
+  src/report.js              report-back: payload build, delivery ledger, adapters, retries
   src/llm.js                 provider table, per-loop routing + live override, compat quirks
   src/server.js              HTTP + WS surface, owner auth, Twilio webhook/relay, boot guards
   src/db.js                  SQLite schema (mandates, calls, turns, acts, gate_decisions,
-                             discoveries, policy_state) + hash chaining + migrations
+                             discoveries, reports, policy_state) + hash chaining + migrations
   src/creds.js               credential loading (env + gateway /proc fallback), redaction
   scripts/seed.js            example mandates (incl. the Hyatt scenario)
   scripts/selftest.js        44 adversarial gate assertions, no network
   scripts/relay-conformance.js  58 assertions on the real Twilio relay wire, no credentials
+  scripts/e2e-loop.js        39 assertions: agent -> MCP -> call -> discoveries -> report
   scripts/sim-call.js        live simulated call, cooperative or adversarial
   ui/index.html              owner-key console
 ```

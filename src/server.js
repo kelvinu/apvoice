@@ -21,6 +21,7 @@ import { routeInfo, setRouting, PROVIDERS } from './llm.js';
 import { redacted, missingTwilio, twilioCreds, get as getKey } from './creds.js';
 import { SimTransport } from './adapters/sim.js';
 import { TwilioRelayTransport, placeCall, previewPayload, relayTwiml, verifyTwilioSignature, RELAY_PATH } from './adapters/twilio.js';
+import { queueCallReport, deliverDue, listReports, reportById, retryReport } from './report.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.APVOICE_PORT || 8130);
@@ -98,6 +99,10 @@ app.get('/healthz', async () => ({
   })(),
   credentials: redacted(),
   twilio_missing: missingTwilio(),
+  reports: (() => {
+    const q = (s) => db.prepare('SELECT COUNT(*) n FROM reports WHERE status = ?').get(s).n;
+    return { pending: q('pending'), delivered: q('delivered'), failed: q('failed') };
+  })(),
   ui: '/ui',
 }));
 
@@ -204,11 +209,57 @@ app.get('/v1/calls/:id', async (req, reply) => {
 });
 
 app.get('/v1/discoveries', async (req) => {
+  const where = ['tenant_id = ?'];
+  const args = [req.query?.tenant_id || 't_default'];
+  if (req.query?.call_id) {
+    where.push('call_id = ?');
+    args.push(req.query.call_id);
+  }
+  if (req.query?.field) {
+    where.push('field = ?');
+    args.push(req.query.field);
+  }
   const rows = db
-    .prepare('SELECT * FROM discoveries WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?')
-    .all(req.query?.tenant_id || 't_default', Number(req.query?.limit || 100));
-  return { ok: true, discoveries: rows };
+    .prepare(`SELECT * FROM discoveries WHERE ${where.join(' AND ')} ORDER BY created_at DESC LIMIT ?`)
+    .all(...args, Number(req.query?.limit || 100));
+  return { ok: true, count: rows.length, discoveries: rows };
 });
+
+// ------------------------------------------------------------------ report-back
+// Where did the outcome of this call actually land? The ledger is the answer, and it is
+// readable so "the call happened and nobody heard about it" is a visible state, not silence.
+app.get('/v1/reports', async (req) => ({
+  ok: true,
+  reports: listReports({
+    callId: req.query?.call_id || null,
+    status: req.query?.status || null,
+    limit: Number(req.query?.limit || 50),
+  }),
+}));
+
+app.get('/v1/reports/:id', async (req, reply) => {
+  const r = reportById(req.params.id);
+  if (!r) return reply.code(404).send({ ok: false, error: 'not found' });
+  return { ok: true, ...r };
+});
+
+/** Re-queue a call's report (e.g. targets were added after the call, or a target was down). */
+app.post('/v1/calls/:id/report', async (req, reply) => {
+  const q = queueCallReport(req.params.id, { force: Boolean(req.body?.force) });
+  if (!q.ok) return reply.code(404).send(q);
+  await deliverDue({ limit: 20 });
+  return { ...q, reports: listReports({ callId: req.params.id }) };
+});
+
+app.post('/v1/reports/:id/retry', async (req, reply) => {
+  const r = retryReport(req.params.id);
+  if (!r.ok) return reply.code(404).send(r);
+  await deliverDue({ limit: 20 });
+  return { ok: true, report: reportById(req.params.id) };
+});
+
+/** Flush anything pending — the same sweep the timer runs, available on demand. */
+app.post('/v1/reports/flush', async () => ({ ok: true, results: await deliverDue({ limit: 50 }) }));
 
 // ------------------------------------------------------------------ policy
 app.get('/v1/policy', async () => ({
@@ -453,3 +504,15 @@ app.get('/ui', async (req, reply) => {
 
 await app.listen({ port: PORT, host: '0.0.0.0' });
 app.log.info(`apvoice listening on :${PORT}  (ui: /ui)`);
+
+// Report-back sweeper. A call ending is the only moment we know a report exists, so anything
+// that failed there (a target down, a slow endpoint) has to be retried by something that is
+// not the call path. Silent by design: the ledger and /healthz hold the truth.
+const SWEEP_MS = Number(process.env.APVOICE_REPORT_SWEEP_MS || 15000);
+if (SWEEP_MS > 0) {
+  const timer = setInterval(() => {
+    deliverDue({ limit: 20 }).catch((e) => app.log.warn({ err: String(e) }, 'report sweep failed'));
+  }, SWEEP_MS);
+  timer.unref?.();
+}
+

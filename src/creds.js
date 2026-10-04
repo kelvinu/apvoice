@@ -17,6 +17,11 @@ const WANTED = [
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
   'XAI_API_KEY',
+  // report-back channels (a mandate names the destination; the credential lives here)
+  'TELEGRAM_BOT_TOKEN',
+  'APBRIDGE_BASE_URL',
+  'APBRIDGE_API_KEY',
+  'APVOICE_REPORT_SECRET',
 ];
 
 let cache = { at: 0, env: {} };

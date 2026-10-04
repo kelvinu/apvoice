@@ -105,6 +105,33 @@ CREATE TABLE IF NOT EXISTS policy_state (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Report-back is a ledger, not a send. One row per (call, channel, target, payload) so a
+-- retry, a restart or an explicit replay cannot deliver the same report twice, and a payload
+-- that legitimately changed (more discoveries landed) is a new row rather than a silent
+-- overwrite of one that already went out.
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+  tenant_id TEXT NOT NULL DEFAULT 't_default',
+  channel TEXT NOT NULL,
+  target TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  next_attempt_at TEXT,
+  last_error TEXT,
+  payload_json TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  response_status INTEGER,
+  response_excerpt TEXT,
+  delivered_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS reports_idem
+  ON reports(call_id, channel, target, payload_hash);
+CREATE INDEX IF NOT EXISTS reports_due ON reports(status, next_attempt_at);
 `);
 
 // --- migrations -----------------------------------------------------------------
@@ -118,6 +145,7 @@ if (!callColumns.includes('origin')) {
 
 export const nowIso = () => new Date().toISOString();
 export const uid = (p) => `${p}_${crypto.randomBytes(9).toString('base64url')}`;
+export const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 
 export function chainHash(prevHash, payload) {
   return crypto

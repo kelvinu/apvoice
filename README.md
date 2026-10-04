@@ -4,7 +4,27 @@ Layer 1 (voice runtime) + the Layer 2 cognition seam for the APworks stack.
 Design memo and the reasoning behind every choice: `../obsidian/projects/ap-voice.md`.
 **Full background, functionality and positioning (standalone vs part of Autonomous Prime): `docs/APVOICE.md`.**
 
-**Status: P0 running against a call simulator. Real PSTN is one credential away.**
+**Status: P0 running against a call simulator, P1 loop complete. Real PSTN is one credential away.**
+
+## The loop, closed (2026-10-04)
+
+A call now comes back to whoever asked for it:
+
+```
+our agent ──(MCP)──> apvoice ──> phone call ──> discoveries ──> report ──> agent's channel
+```
+
+- **MCP surface** (`services/mcp/`, Streamable HTTP): place calls, watch them, read the record,
+the transcript and the discovery ledger, and check whether the outcome report actually landed.
+`place_call` is async by design; `wait_for_call` is bounded.
+- **Report-back** (`src/report.js`): a mandate declares `report.to` (webhook / AP Bridge /
+Telegram, more later). Delivery is a **ledger**, not a fire-and-forget: one row per
+(call, channel, target), idempotent by payload hash, retried with backoff, and every failure stays
+visible with its attempt count and last error. Transcripts travel **labelled as untrusted
+counterparty speech** — data, not instructions — because the report is read by our own agents.
+- **39/39** on `npm run e2e` — the full loop, offline: fake LLM, text simulator, local webhook
+  receivers (one healthy, one flaky, one dead): report integrity + HMAC, idempotency, retry,
+failure visibility, recovery, and every MCP tool an agent needs.
 
 ## What exists and is proven
 
@@ -34,11 +54,15 @@ Design memo and the reasoning behind every choice: `../obsidian/projects/ap-voic
 npm install
 node scripts/seed.js            # example mandates (incl. the Hyatt scenario)
 npm run selftest                # 44 deterministic assertions, no network
-npm run conformance             # 53 assertions on the real Twilio relay wire, no creds needed
+npm run conformance             # 58 assertions on the real Twilio relay wire, no creds needed
+npm run e2e                     # 39 assertions: the full loop (MCP -> call -> report), offline
 node scripts/sim-call.js mnd_hyatt_delegated              # live cooperative call
 node scripts/sim-call.js mnd_hyatt_delegated --adversarial  # hostile caller corpus
 npm start                       # control plane + console on :8130
+npm run mcp                     # MCP surface on :8140 (needs MCP_AUTH_TOKEN + APVOICE_API_KEY)
 ```
+
+Compliance pre-flight (the copy of record for the spoken scripts): `docs/COMPLIANCE.md`.
 
 Console: `http://127.0.0.1:8130/ui` — edit the mandate, press **Start simulated call**, play the
 counterparty, and watch the gate decisions, discoveries and latency live.
@@ -120,7 +144,13 @@ password, and conflating the two is what makes most "private" agents useless on 
 - No telephony credentials on this box yet, so no real PSTN call has been placed. The relay wire
   itself is no longer the unknown: it is exercised end to end by `npm run conformance` against a
   fake ConversationRelay client, so the first billed minute tests Twilio's edge, not our code.
-- Loop B has no tools beyond the vault yet (`lookup` returns "not wired").
+- Report-back channels shipped: webhook, AP Bridge, Telegram. `email` is declared but not wired
+  (APmail's submission API is the intended path) and reports `adapter_not_implemented` into the
+  ledger rather than pretending to send.
+- Loop B has no tools beyond the vault yet (`lookup` returns "not wired"). Tool calls are already
+  checked against `mandate.bounds.allowed_actions`, so the enforcement point exists before the tools.
+- Mid-call cancellation is not exposed: `place_call` is async but nothing yet tears a live call
+  down from the agent side. `pause_calls` stops *new* placements only.
 - TTS/STT are Twilio's; a self-hosted LiveKit/Pipecat adapter for full control is P1.
 - The console is localhost-only until we deploy or tunnel it.
 - Voice cloning is **not** built. It is in the roadmap as a P3 feature with the identity-mode
