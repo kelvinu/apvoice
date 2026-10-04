@@ -2,6 +2,7 @@
 
 Layer 1 (voice runtime) + the Layer 2 cognition seam for the APworks stack.
 Design memo and the reasoning behind every choice: `../obsidian/projects/ap-voice.md`.
+**Full background, functionality and positioning (standalone vs part of Autonomous Prime): `docs/APVOICE.md`.**
 
 **Status: P0 running against a call simulator. Real PSTN is one credential away.**
 
