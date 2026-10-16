@@ -3,6 +3,7 @@
 Layer 1 (voice runtime) + the Layer 2 cognition seam for the APworks stack.
 Design memo and the reasoning behind every choice: `../obsidian/projects/ap-voice.md`.
 **Full background, functionality and positioning (standalone vs part of Autonomous Prime): `docs/APVOICE.md`.**
+**Architectural decisions, and why (repo-local ADRs): `docs/DECISIONS.md`.**
 
 **Status: P0 running against a call simulator, P1 loop complete. Real PSTN is one credential away.**
 
@@ -44,7 +45,7 @@ failure visibility, recovery, and every MCP tool an agent needs.
 - **Discovery ledger** — the actual product value. Calls become structured data.
 - **Budgets, circuit breaker, do-not-call, hash-chained call record, owner tokens.**
 - **44/44 adversarial gate assertions** (`npm run selftest`) + a live hostile-caller corpus.
-- **53/53 Twilio relay conformance assertions** (`npm run conformance`) — the whole PSTN wire
+- **58/58 Twilio relay conformance assertions** (`npm run conformance`) — the whole PSTN wire
   exercised against a fake ConversationRelay client and a fake LLM, with **no Twilio credentials
   and no billed minute** (see `## The wire, proven without a phone`).
 
@@ -152,6 +153,8 @@ password, and conflating the two is what makes most "private" agents useless on 
 - Mid-call cancellation is not exposed: `place_call` is async but nothing yet tears a live call
   down from the agent side. `pause_calls` stops *new* placements only.
 - TTS/STT are Twilio's; a self-hosted LiveKit/Pipecat adapter for full control is P1.
+  A full-duplex speech-to-speech engine (PersonaPlex/Moshi class) is **not** the L1 path — see
+  `docs/DECISIONS.md` (ADR-001) for why, so this one does not get re-litigated.
 - The console is localhost-only until we deploy or tunnel it.
 - Voice cloning is **not** built. It is in the roadmap as a P3 feature with the identity-mode
   policy above attached to it, because that is the highest-risk component in the whole system.

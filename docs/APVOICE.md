@@ -72,6 +72,7 @@ Layer 0  Telephony / media   Twilio PSTN, numbers, recording, ConversationRelay.
 Layer 1  Voice runtime       realtime session: STT, endpointing, barge-in, TTS, turn-taking.
                              Self-host target (LiveKit Agents / Pipecat); today Twilio's relay
                              provides STT/TTS and we own the session core.
+                             A full-duplex S2S model is not the L1 path — ADR-001 in `docs/DECISIONS.md`.
 Layer 2  Cognition           the brain: objective, memory, tools, policy. This is where APworks lives.
 ```
 
@@ -270,7 +271,8 @@ health endpoint returns redacted `<set:length>` placeholders.
 - Report-back ships webhook / AP Bridge / Telegram; `email` is declared and returns
   `adapter_not_implemented` into the ledger (APmail's submission API is the intended path).
 - No mid-call cancellation from the agent side (`pause_calls` stops new placements only).
-- TTS/STT are Twilio's. Self-hosted LiveKit/Pipecat is P1.
+- TTS/STT are Twilio's. Self-hosted LiveKit/Pipecat is P1. A full-duplex S2S engine
+  (PersonaPlex/Moshi class) was evaluated and rejected — `docs/DECISIONS.md` ADR-001.
 - The console is localhost-only until deployed. Voice cloning is not built (P3, gated on the identity
   policy).
 - No callback scheduling, voicemail detection, warm transfer, or APworks writeback.
@@ -424,6 +426,7 @@ An agent that can dial but cannot be trusted not to say the wrong thing is worse
 apvoice/
   README.md                  what exists and is proven, condensed
   docs/APVOICE.md            this document (background + functionality + positioning)
+  docs/DECISIONS.md          repo-local ADRs; ADR-001 = why a full-duplex S2S engine is not L1
   docs/COMPLIANCE.md         disclosure script, recording-consent matrix, process-vs-code gaps
   docs/DEPLOY.md             Fly + Twilio runbook, verify-before-dialling checklist, gotchas
   services/mcp/              MCP surface our agents drive (Streamable HTTP, its own README)
