@@ -1,0 +1,11 @@
+.git
+node_modules
+data
+evidence
+*.png
+*.db
+*.db-wal
+*.db-shm
+.env
+*.log
+.DS_Store
